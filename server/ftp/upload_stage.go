@@ -31,14 +31,56 @@ func InitStage() {
 }
 
 type UploadingFile struct {
-	name        string
-	size        int64
-	modTime     time.Time
-	refCount    int
-	currentPath string
-	softLinks   []patricia.Prefix
-	mvCallback  func(string)
-	rmCallback  func()
+	name         string
+	size         int64
+	modTime      time.Time
+	refCount     int
+	originalPath patricia.Prefix
+	currentPath  string
+	softLinks    []patricia.Prefix
+	mvCallback   func(string)
+	rmCallback   func()
+	pending      func(time.Time) error
+}
+
+// SFTP clients such as rclone send SETSTAT after CLOSE. Drivers that only
+// accept timestamps on create need the mtime before the upload starts.
+func (u *UploadingFile) awaitModTime(cancel func(), put func(time.Time) error) {
+	stageMutex.Lock()
+	defer stageMutex.Unlock()
+	u.pending = put
+	u.rmCallback = cancel
+	// A client may close a file without ever setting its attributes.
+	time.AfterFunc(2*time.Second, func() {
+		stageMutex.Lock()
+		start, mtime := u.pending, u.modTime
+		u.pending = nil
+		stageMutex.Unlock()
+		if start != nil {
+			if err := start(mtime); err != nil && !errors.Is(err, context.Canceled) {
+				log.Errorf("[ftp-stage] upload failed: %v", err)
+			}
+		}
+	})
+}
+
+func setStageTimes(path string, atime, mtime time.Time) (func(time.Time) error, error) {
+	stageMutex.Lock()
+	defer stageMutex.Unlock()
+	u, err := lookupStage(path)
+	if err != nil {
+		return nil, err
+	}
+	start := u.pending
+	if start == nil {
+		return nil, errs.NotSupport
+	}
+	if err := os.Chtimes(u.name, atime, mtime); err != nil {
+		return nil, err
+	}
+	u.modTime = mtime
+	u.pending = nil
+	return start, nil
 }
 
 func (u *UploadingFile) SetRemoveCallback(rm func()) {
@@ -56,13 +98,14 @@ func MakeStage(ctx context.Context, buffer *os.File, size int64, path string, mv
 	defer stageMutex.Unlock()
 	prefix := patricia.Prefix(path)
 	f := &UploadingFile{
-		name:        buffer.Name(),
-		size:        size,
-		modTime:     time.Now(),
-		refCount:    1,
-		currentPath: path,
-		softLinks:   []patricia.Prefix{},
-		mvCallback:  mv,
+		name:         buffer.Name(),
+		size:         size,
+		modTime:      time.Now(),
+		refCount:     1,
+		originalPath: prefix,
+		currentPath:  path,
+		softLinks:    []patricia.Prefix{},
+		mvCallback:   mv,
 	}
 	if !stage.Insert(prefix, f) {
 		return nil, nil, ErrStagePathConflict
@@ -78,17 +121,9 @@ func MakeStage(ctx context.Context, buffer *os.File, size int64, path string, mv
 func Borrow(ctx context.Context, path string) (*BorrowedFile, error) {
 	stageMutex.Lock()
 	defer stageMutex.Unlock()
-	prefix := patricia.Prefix(path)
-	v := stage.Get(prefix)
-	if v == nil {
-		return nil, errs.ObjectNotFound
-	}
-	s, ok := v.(*UploadingFile)
-	if !ok {
-		s = v.(*softLink).target
-	}
-	if s.currentPath != path {
-		return nil, ErrStageMoved
+	s, err := lookupStage(path)
+	if err != nil {
+		return nil, err
 	}
 	borrowed, err := os.OpenFile(s.name, os.O_RDONLY, 0o644)
 	if err != nil {
@@ -98,7 +133,9 @@ func Borrow(ctx context.Context, path string) (*BorrowedFile, error) {
 	log.Debugf("[ftp-stage] borrow [%s] succeed", s.name)
 	return &BorrowedFile{
 		file: borrowed,
-		path: prefix,
+		// The last reader may have opened the renamed path. Drop the
+		// original stage so the pending rename still runs in that case.
+		path: s.originalPath,
 		ctx:  ctx,
 	}, nil
 }
@@ -165,11 +202,9 @@ func ListStage(path string) map[string]model.Obj {
 	return ret
 }
 
-func StatStage(path string) (os.FileInfo, error) {
-	stageMutex.Lock()
-	defer stageMutex.Unlock()
-	prefix := patricia.Prefix(path)
-	v := stage.Get(prefix)
+// Caller holds stageMutex.
+func lookupStage(path string) (*UploadingFile, error) {
+	v := stage.Get(patricia.Prefix(path))
 	if v == nil {
 		return nil, errs.ObjectNotFound
 	}
@@ -180,23 +215,25 @@ func StatStage(path string) (os.FileInfo, error) {
 	if s.currentPath != path {
 		return nil, ErrStageMoved
 	}
+	return s, nil
+}
+
+func StatStage(path string) (os.FileInfo, error) {
+	stageMutex.Lock()
+	defer stageMutex.Unlock()
+	s, err := lookupStage(path)
+	if err != nil {
+		return nil, err
+	}
 	return os.Stat(s.name)
 }
 
 func MoveStage(from, to string) error {
 	stageMutex.Lock()
 	defer stageMutex.Unlock()
-	prefix := patricia.Prefix(from)
-	v := stage.Get(prefix)
-	if v == nil {
-		return errs.ObjectNotFound
-	}
-	s, ok := v.(*UploadingFile)
-	if !ok {
-		s = v.(*softLink).target
-	}
-	if s.currentPath != from {
-		return ErrStageMoved
+	s, err := lookupStage(from)
+	if err != nil {
+		return err
 	}
 	slPrefix := patricia.Prefix(to)
 	sl := &softLink{target: s}
@@ -211,17 +248,9 @@ func MoveStage(from, to string) error {
 func RemoveStage(path string) error {
 	stageMutex.Lock()
 	defer stageMutex.Unlock()
-	prefix := patricia.Prefix(path)
-	v := stage.Get(prefix)
-	if v == nil {
-		return errs.ObjectNotFound
-	}
-	s, ok := v.(*UploadingFile)
-	if !ok {
-		s = v.(*softLink).target
-	}
-	if s.currentPath != path {
-		return ErrStageMoved
+	s, err := lookupStage(path)
+	if err != nil {
+		return err
 	}
 	s.currentPath = ""
 	if s.rmCallback != nil {

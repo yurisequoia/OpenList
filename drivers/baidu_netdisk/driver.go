@@ -135,10 +135,11 @@ func (d *BaiduNetdisk) Rename(ctx context.Context, srcObj model.Obj, newName str
 	}
 
 	if srcObj, ok := srcObj.(*model.ObjThumb); ok {
-		srcObj.SetPath(stdpath.Join(stdpath.Dir(srcObj.GetPath()), newName))
-		srcObj.Name = newName
-		srcObj.Modified = time.Now()
-		return srcObj, nil
+		// Renaming a temporary upload must preserve its original file time.
+		renamed := *srcObj
+		renamed.SetPath(stdpath.Join(stdpath.Dir(srcObj.GetPath()), newName))
+		renamed.Name = newName
+		return &renamed, nil
 	}
 	return nil, nil
 }
@@ -180,7 +181,7 @@ func (d *BaiduNetdisk) PutRapid(ctx context.Context, dstDir model.Obj, stream mo
 	}
 	// 修复时间，具体原因见 Put 方法注释的 **注意**
 	newFile.Ctime = stream.CreateTime().Unix()
-	newFile.Mtime = stream.ModTime().Unix()
+	newFile.LocalMtime = mtime
 	return fileToObj(newFile), nil
 }
 
@@ -282,9 +283,6 @@ func (d *BaiduNetdisk) Put(ctx context.Context, dstDir model.Obj, stream model.F
 		}
 		if precreateResp.ReturnType == 2 {
 			// rapid upload, since got md5 match from baidu server
-			// 修复时间，具体原因见 Put 方法注释的 **注意**
-			precreateResp.File.Ctime = ctime
-			precreateResp.File.Mtime = mtime
 			return fileToObj(precreateResp.File), nil
 		}
 	}
@@ -386,7 +384,7 @@ uploadLoop:
 	}
 	// 修复时间，具体原因见 Put 方法注释的 **注意**
 	newFile.Ctime = ctime
-	newFile.Mtime = mtime
+	newFile.LocalMtime = mtime
 	// 上传成功清理进度
 	base.SaveUploadProgress(d, nil, d.AccessToken, contentMd5)
 	return fileToObj(newFile), nil
@@ -421,7 +419,7 @@ func (d *BaiduNetdisk) precreate(ctx context.Context, path string, streamSize in
 	// 修复时间，具体原因见 Put 方法注释的 **注意**
 	if precreateResp.ReturnType == 2 {
 		precreateResp.File.Ctime = ctime
-		precreateResp.File.Mtime = mtime
+		precreateResp.File.LocalMtime = mtime
 	}
 
 	return &precreateResp, nil

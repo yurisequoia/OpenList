@@ -1,6 +1,7 @@
 package sftp
 
 import (
+	"errors"
 	"os"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
@@ -25,15 +26,15 @@ func (s *DriverAdapter) OpenDir(_ string) (sftpd.Dir, error) {
 }
 
 func (s *DriverAdapter) Remove(name string) error {
-	return s.FtpDriver.Remove(name)
+	return sftpError(s.FtpDriver.Remove(name))
 }
 
 func (s *DriverAdapter) Rename(old, new string, _ uint32) error {
-	return s.FtpDriver.Rename(old, new)
+	return sftpError(s.FtpDriver.Rename(old, new))
 }
 
 func (s *DriverAdapter) Mkdir(name string, attr *sftpd.Attr) error {
-	return s.FtpDriver.Mkdir(name, attr.Mode)
+	return sftpError(s.FtpDriver.Mkdir(name, attr.Mode))
 }
 
 func (s *DriverAdapter) Rmdir(name string) error {
@@ -43,13 +44,27 @@ func (s *DriverAdapter) Rmdir(name string) error {
 func (s *DriverAdapter) Stat(name string, _ bool) (*sftpd.Attr, error) {
 	stat, err := s.FtpDriver.Stat(name)
 	if err != nil {
-		return nil, err
+		return nil, sftpError(err)
 	}
 	return fileInfoToSftpAttr(stat), nil
 }
 
-func (s *DriverAdapter) SetStat(_ string, _ *sftpd.Attr) error {
-	return errs.NotSupport
+// sftpd uses os.IsNotExist and os.IsPermission to select the SFTP status.
+func sftpError(err error) error {
+	if errs.IsObjectNotFound(err) || errors.Is(err, ftp.ErrStageMoved) {
+		return os.ErrNotExist
+	}
+	if errors.Is(err, errs.PermissionDenied) {
+		return os.ErrPermission
+	}
+	return err
+}
+
+func (s *DriverAdapter) SetStat(name string, attr *sftpd.Attr) error {
+	if attr == nil || attr.Flags != sftpd.ATTR_TIME {
+		return errs.NotSupport
+	}
+	return sftpError(s.FtpDriver.Chtimes(name, attr.ATime, attr.MTime))
 }
 
 func (s *DriverAdapter) ReadLink(_ string) (string, error) {
@@ -65,13 +80,17 @@ func (s *DriverAdapter) RealPath(path string) (string, error) {
 }
 
 func (s *DriverAdapter) GetHandle(name string, flags uint32, _ *sftpd.Attr, offset uint64) (sftpd.FileTransfer, error) {
-	return s.FtpDriver.GetHandle(name, sftpFlagToOpenMode(flags), int64(offset))
+	handle, err := s.FtpDriver.GetHandle(name, sftpFlagToOpenMode(flags), int64(offset))
+	if upload, ok := handle.(*ftp.FileUploadProxy); ok && upload != nil {
+		upload.WaitForModTime = true
+	}
+	return handle, sftpError(err)
 }
 
 func (s *DriverAdapter) ReadDir(name string) ([]sftpd.NamedAttr, error) {
 	dir, err := s.FtpDriver.ReadDir(name)
 	if err != nil {
-		return nil, err
+		return nil, sftpError(err)
 	}
 	ret := make([]sftpd.NamedAttr, len(dir))
 	for i, d := range dir {

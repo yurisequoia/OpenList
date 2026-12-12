@@ -63,7 +63,10 @@ func fileToObj(f File) *model.ObjThumb {
 	if f.ServerCtime == 0 {
 		f.ServerCtime = f.Ctime
 	}
-	if f.ServerMtime == 0 {
+	if f.Isdir == 0 && f.LocalMtime > 0 {
+		// File listings expose the timestamp supplied at upload as local_mtime.
+		f.ServerMtime = f.LocalMtime
+	} else if f.ServerMtime == 0 {
 		f.ServerMtime = f.Mtime
 	}
 	return &model.ObjThumb{

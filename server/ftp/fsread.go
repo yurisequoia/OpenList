@@ -6,8 +6,10 @@ import (
 	fs2 "io/fs"
 	"net/http"
 	"os"
+	stdpath "path"
 	"time"
 
+	"github.com/OpenListTeam/OpenList/v4/internal/cache"
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/fs"
@@ -80,8 +82,17 @@ func (f *FileDownloadProxy) Write(p []byte) (n int, err error) {
 	return 0, errs.NotSupport
 }
 
+type directoryTime struct {
+	id       string
+	original time.Time
+	modified time.Time
+}
+
+var dirTimes = cache.NewKeyedCache[directoryTime](time.Hour)
+
 type OsFileInfoAdapter struct {
-	obj model.Obj
+	obj  model.Obj
+	path string
 }
 
 func (o *OsFileInfoAdapter) Name() string {
@@ -101,6 +112,11 @@ func (o *OsFileInfoAdapter) Mode() fs2.FileMode {
 }
 
 func (o *OsFileInfoAdapter) ModTime() time.Time {
+	if o.obj.IsDir() {
+		if t, ok := dirTimes.Get(o.path); ok && t.id == o.obj.GetID() && t.original.Equal(o.obj.ModTime()) {
+			return t.modified
+		}
+	}
 	return o.obj.ModTime()
 }
 
@@ -133,7 +149,7 @@ func Stat(ctx context.Context, path string) (os.FileInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &OsFileInfoAdapter{obj: obj}, nil
+	return &OsFileInfoAdapter{obj: obj, path: reqPath}, nil
 }
 
 func List(ctx context.Context, path string) ([]os.FileInfo, error) {
@@ -163,7 +179,7 @@ func List(ctx context.Context, path string) ([]os.FileInfo, error) {
 	}
 	ret := make([]os.FileInfo, len(objs))
 	for i, obj := range objs {
-		ret[i] = &OsFileInfoAdapter{obj: obj}
+		ret[i] = &OsFileInfoAdapter{obj: obj, path: stdpath.Join(reqPath, obj.GetName())}
 	}
 	return ret, nil
 }

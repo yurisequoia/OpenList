@@ -13,6 +13,8 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/fs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
+	"github.com/OpenListTeam/OpenList/v4/internal/op"
+	"github.com/OpenListTeam/OpenList/v4/server/common"
 	ftpserver "github.com/fclairamb/ftpserverlib"
 	"github.com/spf13/afero"
 )
@@ -77,8 +79,46 @@ func (a *AferoAdapter) Chown(_ string, _, _ int) error {
 	return errs.NotSupport
 }
 
-func (a *AferoAdapter) Chtimes(_ string, _ time.Time, _ time.Time) error {
-	return errs.NotSupport
+func (a *AferoAdapter) Chtimes(name string, atime, mtime time.Time) error {
+	user := a.ctx.Value(conf.UserKey).(*model.User)
+	path, err := user.JoinPath(name)
+	if err != nil {
+		return err
+	}
+	if err := uploadAuth(a.ctx, path); err != nil {
+		return err
+	}
+	meta, err := op.GetNearestMeta(path)
+	if err != nil && !errors.Is(err, errs.MetaNotFound) {
+		return err
+	}
+	if !common.CanAccess(user, meta, path, a.ctx.Value(conf.MetaPassKey).(string)) || !common.CanWrite(user, meta, path) {
+		return errs.PermissionDenied
+	}
+	start, err := setStageTimes(path, atime, mtime)
+	if err == nil {
+		return start(mtime)
+	}
+	if !errors.Is(err, errs.ObjectNotFound) {
+		return err
+	}
+	obj, err := fs.Get(context.WithValue(a.ctx, conf.MetaKey, meta), path, &fs.GetArgs{})
+	if err != nil {
+		return err
+	}
+	if model.ObjHasMask(obj, model.NoWrite) {
+		return errs.PermissionDenied
+	}
+	if !obj.IsDir() {
+		if obj.ModTime().Unix() == mtime.Unix() {
+			return nil
+		}
+		return errs.NotSupport
+	}
+	// Cloud drivers cannot set directory timestamps. Keep the SFTP view
+	// consistent while the underlying directory version is unchanged.
+	dirTimes.Set(path, directoryTime{obj.GetID(), obj.ModTime(), mtime})
+	return nil
 }
 
 func (a *AferoAdapter) ReadDir(name string) ([]os.FileInfo, error) {
@@ -104,9 +144,11 @@ func (a *AferoAdapter) GetHandle(name string, flags int, offset int64) (ftpserve
 			return nil, err
 		}
 		if (flags & os.O_EXCL) != 0 {
+			_ = f.Close()
 			return nil, errs.ObjectAlreadyExists
 		}
 		if (flags & os.O_WRONLY) != 0 {
+			_ = f.Close()
 			return nil, errors.New("cannot write to uploading file")
 		}
 		_, err = f.Seek(offset, io.SeekStart)

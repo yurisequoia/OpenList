@@ -25,10 +25,11 @@ import (
 
 type FileUploadProxy struct {
 	ftpserver.FileTransfer
-	buffer *os.File
-	path   string
-	ctx    context.Context
-	trunc  bool
+	WaitForModTime bool
+	buffer         *os.File
+	path           string
+	ctx            context.Context
+	trunc          bool
 }
 
 func uploadAuth(ctx context.Context, path string) error {
@@ -124,17 +125,33 @@ func (f *FileUploadProxy) Close() error {
 	if f.trunc {
 		_ = fs.Remove(f.ctx, f.path)
 	}
+	obj := &model.Object{Name: name, Size: size, Modified: time.Now()}
 	s := &stream.FileStream{
-		Obj: &model.Object{
-			Name:     name,
-			Size:     size,
-			Modified: time.Now(),
-		},
+		Obj:          obj,
 		Mimetype:     contentType,
 		WebPutAsTask: true,
 		Reader:       f.buffer,
 	}
 	s.Add(borrow)
+	if f.WaitForModTime {
+		ctx, cancel := context.WithCancel(f.ctx)
+		sf.awaitModTime(cancel, func(mtime time.Time) error {
+			defer cancel()
+			if err := ctx.Err(); err != nil {
+				_ = s.Close()
+				return err
+			}
+			obj.Modified = mtime
+			// Finish the temporary upload before rclone removes the old
+			// destination and renames the new file.
+			task, err := fs.PutAsTask(ctx, dir, s, fs.WaitForUpload)
+			if task == nil {
+				_ = s.Close()
+			}
+			return err
+		})
+		return nil
+	}
 	task, err := fs.PutAsTask(f.ctx, dir, s)
 	if err != nil {
 		_ = s.Close()
