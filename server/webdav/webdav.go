@@ -521,14 +521,19 @@ func (h *Handler) handlePut(w http.ResponseWriter, r *http.Request) (status int,
 	}
 	w.Header().Del("Etag")
 	fsStream := &stream.FileStream{
-		Obj:      &obj,
-		Reader:   r.Body,
-		Mimetype: r.Header.Get("Content-Type"),
+		Obj:          &obj,
+		Reader:       r.Body,
+		Mimetype:     r.Header.Get("Content-Type"),
+		WebPutAsTask: true,
 	}
 	if fsStream.Mimetype == "" {
 		fsStream.Mimetype = utils.GetMimeType(reqPath)
 	}
-	err = fs.PutDirectly(ctx, path.Dir(reqPath), fsStream)
+	// Keep the lock and wait for the stored object before computing its ETag.
+	upload, err := fs.PutAsTask(ctx, parentPath, fsStream, fs.WaitForUpload)
+	if err != nil && upload == nil {
+		_ = fsStream.Close() // failed before the task took ownership
+	}
 	if errs.IsNotFoundError(err) {
 		return http.StatusNotFound, err
 	}

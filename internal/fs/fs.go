@@ -125,8 +125,8 @@ func PutDirectly(ctx context.Context, dstDirPath string, file model.FileStreamer
 	return err
 }
 
-func PutAsTask(ctx context.Context, dstDirPath string, file model.FileStreamer) (task.TaskExtensionInfo, error) {
-	t, err := putAsTask(ctx, dstDirPath, file)
+func PutAsTask(ctx context.Context, dstDirPath string, file model.FileStreamer, opts ...UploadOption) (task.TaskExtensionInfo, error) {
+	t, err := putAsTask(ctx, dstDirPath, file, opts...)
 	if err != nil {
 		log.Errorf("failed put %s: %+v", dstDirPath, err)
 	}
