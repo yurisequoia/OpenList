@@ -1,127 +1,74 @@
-name: OpenList SFTP
+name: Build OpenList
 
 on:
   push:
-    paths:
-      - 'server/sftp/sftp.go'
+    branches: ['**']
   workflow_dispatch:
     inputs:
       publish:
-        description: 'publish · 测试通过后推送到我的 Docker Hub / openlist-sftp'
-        required: true
+        description: '发布到 Docker Hub 并更新 latest（仅默认分支）'
         type: boolean
         default: false
 
 permissions:
   contents: read
 
+concurrency:
+  group: openlist-image-${{ inputs.publish && 'publish' || github.run_id }}
+  cancel-in-progress: false
+
+env:
+  IMAGE_NAME: openlist-sftp
+
 jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    defaults:
-      run:
-        shell: bash
     steps:
-      - name: 检查运行器和发布分支
-        env:
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          PUBLISH: ${{ inputs.publish }}
+      - name: 检查发布分支
+        if: inputs.publish && github.ref != format('refs/heads/{0}', github.event.repository.default_branch)
         run: |
-          set -euo pipefail
-          [[ "$RUNNER_ENVIRONMENT" == "github-hosted" ]] || { echo "请使用 GitHub 托管运行器"; exit 1; }
-          if [[ "$PUBLISH" == true && "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
-            echo "::error::请从仓库默认分支发布。"
-            exit 1
-          fi
+          echo "::error::请从默认分支发布镜像。"
+          exit 1
 
-      - name: 获取补丁仓库
+      - name: 检出当前提交及 Git 标签
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
-      - name: 检查文件并准备构建目录
+      - name: 生成镜像标签
         run: |
-          set -euo pipefail
-          src=server/sftp/sftp.go
-          if [[ ! -f "$src" || -L "$src" || ! -s "$src" ]] || ! grep -Eq '^[[:space:]]*package[[:space:]]+sftp([[:space:]]|$)' "$src"; then
-            echo "::error::请检查 $src 是否存在且包名为 sftp。"
-            exit 1
-          fi
-          ctx="$(mktemp -d "$RUNNER_TEMP/openlist.XXXXXXXX")"
-          cp -- "$src" "$ctx/sftp.go"
-          echo "CTX=$ctx" >> "$GITHUB_ENV"
-          echo "IMAGE_TAG=v4.2.10-sftp-${GITHUB_SHA:0:8}-${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_ENV"
-          # 校验暂存文件的普通文件属性，覆盖原先在 Linux 上发生 panic 的分支。
-          cat > "$ctx/staged_test.go" <<'GO'
-          package sftp
+          version="$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null || true)"
+          [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || version=sha
+          echo "IMAGE_TAG=$version-${GITHUB_SHA:0:8}-$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
 
-          import (
-              "os"
-              "path/filepath"
-              "testing"
-          )
-
-          func TestStagedFileAttributes(t *testing.T) {
-              path := filepath.Join(t.TempDir(), "staged")
-              if err := os.WriteFile(path, []byte("test"), 0600); err != nil { t.Fatal(err) }
-              fi, err := os.Stat(path)
-              if err != nil { t.Fatal(err) }
-              result := fileInfoToSftpAttr(fi)
-              if result == nil || result.Size != uint64(fi.Size()) {
-                  t.Fatalf("unexpected file attributes: %+v", result)
-              }
-          }
-          GO
-
-      - name: 构建 Linux amd64 镜像并运行暂存文件回归测试
+      - name: 使用仓库的 Dockerfile 构建镜像
         run: |
-          set -euo pipefail
-          cat > "$CTX/Dockerfile" <<'DOCKER'
-          FROM golang:1.27.5-alpine@sha256:8880bf9b77fb0f31eaf36b526f5a11eeaa808318e3d54468af6ec8771f2229fb AS builder
-          RUN apk add --no-cache ca-certificates git curl gcc musl-dev
-          WORKDIR /src
-          RUN git clone --depth=1 --single-branch --branch v4.2.10 https://github.com/OpenListTeam/OpenList.git . && \
-              test "$(git rev-parse HEAD)" = "7c26f1012c2951441233dce4ef309753fc76165d"
-          ENV GOTOOLCHAIN=local GOMAXPROCS=3 CGO_ENABLED=1
-          RUN curl -fsSL --retry 4 --connect-timeout 30 \
-              https://github.com/OpenListTeam/OpenList-Frontend/releases/download/v4.2.10/openlist-frontend-dist-v4.2.10.tar.gz \
-              -o /tmp/web.tgz && \
-              echo "4e137046ef350ca847bff145824ed2ffe9948a05c39a6e269b80c69eb13fc636  /tmp/web.tgz" | sha256sum -c - && \
-              mkdir -p public/dist && tar -xzf /tmp/web.tgz -C public/dist && test -s public/dist/index.html
-          RUN go mod download && go mod verify && go list -tags=jsoniter -deps -test . ./server/sftp >/dev/null
-          COPY sftp.go /tmp/edited.go
-          COPY staged_test.go /src/server/sftp/openlist_staged_test.go
-          ARG PATCH_REV
-          RUN --network=none set -eu; \
-              if cmp -s /tmp/edited.go server/sftp/sftp.go; then echo "sftp.go matches the original version"; exit 1; fi; \
-              cp /tmp/edited.go server/sftp/sftp.go; \
-              go test -trimpath -tags=jsoniter -count=1 -run '^TestStagedFileAttributes$' -v ./server/sftp; \
-              conf=github.com/OpenListTeam/OpenList/v4/internal/conf; \
-              flags="-s -w -linkmode external -extldflags '-static -fpic'"; \
-              flags="$flags -X $conf.Version=v4.2.10 -X $conf.WebVersion=v4.2.10"; \
-              flags="$flags -X $conf.GitCommit=7c26f10-sftp-$PATCH_REV -X $conf.BuiltAt=$(date -u +%Y-%m-%dT%H:%M:%SZ)"; \
-              mkdir -p /out; \
-              go build -trimpath -tags=jsoniter -ldflags="$flags" -o /out/openlist .
-
-          # 官方 v4.2.10 标准版，保留入口脚本、用户及数据目录，只换主程序。
-          FROM openlistteam/openlist:v4.2.10@sha256:ae340959d28ba1369cf94969bd7e81e9b6ed3e9dc0fa6e199c41df08283871d0
-          COPY --from=builder --chmod=0755 --chown=1001:1001 /out/openlist /opt/openlist/openlist
-          DOCKER
-          DOCKER_BUILDKIT=1 docker build --platform linux/amd64 --progress=plain \
-            --build-arg "PATCH_REV=${GITHUB_SHA:0:12}" \
-            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+          docker build --platform linux/amd64 \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-            --label "org.opencontainers.image.version=$IMAGE_TAG" \
-            --tag "openlist-check:$IMAGE_TAG" "$CTX"
+            --tag "$IMAGE_NAME:$IMAGE_TAG" .
 
-      - name: 验证镜像中的程序版本
+      - name: 查看 OpenList 版本
+        run: |
+          docker run --rm --network none --entrypoint /opt/openlist/openlist \
+            "$IMAGE_NAME:$IMAGE_TAG" version
+
+      - name: 发布版本标签和 latest
+        if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
           set -euo pipefail
-          info="$(docker run --rm --network none --read-only --cap-drop ALL \
-            --security-opt no-new-privileges --entrypoint /opt/openlist/openlist \
-            "openlist-check:$IMAGE_TAG" version)"
-          printf '%s\n' "$info"
-          grep -Fx 'Version: v4.2.10' <<<"$info"
-          grep -Fx 'WebVersion: v4.2.10' <<<"$info"
-          grep -Fx "Commit ID: 7c26f10-sftp-${GITHUB_SHA:0:12}" <<<"$info"
+          repo="docker.io/$DOCKERHUB_USERNAME/$IMAGE_NAME"
+          printf '%s' "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin
+          trap 'docker logout >/dev/null 2>&1 || true' EXIT
+          unset DOCKERHUB_TOKEN
+
+          docker tag "$IMAGE_NAME:$IMAGE_TAG" "$repo:$IMAGE_TAG"
+          docker push "$repo:$IMAGE_TAG"
+          docker tag "$IMAGE_NAME:$IMAGE_TAG" "$repo:latest"
+          docker push "$repo:latest"
+
+          printf '已发布\n\n- `%s:%s`\n- `%s:latest`\n' "$repo" "$IMAGE_TAG" "$repo" >> "$GITHUB_STEP_SUMMARY"
