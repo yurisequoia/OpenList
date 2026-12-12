@@ -111,8 +111,13 @@ func fileInfoToSftpAttr(stat os.FileInfo) *sftpd.Attr {
 	ret.Flags |= sftpd.ATTR_MODE
 	ret.Mode = stat.Mode()
 	ret.Flags |= sftpd.ATTR_TIME
-	ret.ATime = stat.Sys().(model.Obj).CreateTime()
 	ret.MTime = stat.ModTime()
+	if obj, ok := stat.Sys().(model.Obj); ok {
+		ret.ATime = obj.CreateTime()
+	} else {
+		// Staged uploads use os.Stat, which has no portable access time.
+		ret.ATime = ret.MTime
+	}
 	return ret
 }
 
